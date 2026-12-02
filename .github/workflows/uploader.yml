@@ -10,24 +10,45 @@ on:
       - src/libs/Directory.Build.props
       - .github/workflows/uploader.yml
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: native-uploader-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  linux-x64:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-latest
+            manifest: uploader-manifest.json
+          - rid: osx-arm64
+            runner: macos-15
+            manifest: uploader-manifest-osx-arm64.json
+    name: Native uploader (${{ matrix.rid }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      UPLOADER_RID: ${{ matrix.rid }}
+      UPLOADER_MANIFEST: ${{ matrix.manifest }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - name: Reserve linker swap
+      - name: Verify target architecture
+        shell: bash
+        run: |
+          case "$UPLOADER_RID:$(uname -s):$(uname -m)" in
+            linux-x64:Linux:x86_64|osx-arm64:Darwin:arm64) ;;
+            *) echo "::error::Native runner does not match $UPLOADER_RID"; exit 1 ;;
+          esac
+      - name: Reserve Linux linker swap
+        if: matrix.rid == 'linux-x64'
         run: |
           sudo fallocate -l 8G /mnt/uploader.swap
           sudo chmod 600 /mnt/uploader.swap
@@ -36,34 +57,72 @@ jobs:
       - name: Publish trimmed native executable
         run: >-
           dotnet publish src/tools/AppStoreConnect.Uploader/AppStoreConnect.Uploader.csproj
-          -c Release -r linux-x64 -o artifacts/native
+          -c Release -r ${{ matrix.rid }} -o artifacts/native
           -p:GeneratePackageOnBuild=false -p:ContinuousIntegrationBuild=true
+          -p:TreatWarningsAsErrors=true
       - name: Exercise final native executable without network
         run: |
           artifacts/native/appstoreconnect-upload --help
           artifacts/native/appstoreconnect-upload self-test
       - name: Package and record exact identity
+        shell: bash
         run: |
           mkdir -p artifacts/release
-          gzip -9 -n -c artifacts/native/appstoreconnect-upload > artifacts/release/appstoreconnect-upload-linux-x64.gz
+          gzip -9 -n -c artifacts/native/appstoreconnect-upload > "artifacts/release/appstoreconnect-upload-$UPLOADER_RID.gz"
           python3 - <<'PYCODE'
           import hashlib,json,os,subprocess
           from pathlib import Path
+          rid=os.environ['UPLOADER_RID']
           binary=Path('artifacts/native/appstoreconnect-upload')
-          archive=Path('artifacts/release/appstoreconnect-upload-linux-x64.gz')
+          archive=Path(f'artifacts/release/appstoreconnect-upload-{rid}.gz')
           digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
           manifest=dict(schemaVersion=1,repository=os.environ['GITHUB_REPOSITORY'],sourceCommit=os.environ['GITHUB_SHA'],
-              workflowRun=os.environ['GITHUB_RUN_ID'],rid='linux-x64',nativeAot=True,
+              workflowRun=os.environ['GITHUB_RUN_ID'],rid=rid,nativeAot=True,
               dotnetSdk=subprocess.check_output(['dotnet','--version'],text=True).strip(),
               compressedBytes=archive.stat().st_size,sha256=digest(archive),binaryBytes=binary.stat().st_size,binarySha256=digest(binary))
-          Path('artifacts/release/uploader-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          Path('artifacts/release',os.environ['UPLOADER_MANIFEST']).write_text(json.dumps(manifest,indent=2)+'\n')
           print(json.dumps(manifest))
           PYCODE
-      - name: Publish commit-bound binary
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-uploader-${{ matrix.rid }}
+          path: artifacts/release/*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-uploader-*
+          path: artifacts/release
+          merge-multiple: true
+      - name: Verify both commit-bound artifacts
+        run: |
+          python3 - <<'PYCODE'
+          import gzip,hashlib,json,os
+          from pathlib import Path
+          root=Path('artifacts/release')
+          for rid, name in [('linux-x64','uploader-manifest.json'), ('osx-arm64','uploader-manifest-osx-arm64.json')]:
+              manifest=json.loads((root/name).read_text())
+              archive=(root/f'appstoreconnect-upload-{rid}.gz').read_bytes()
+              binary=gzip.decompress(archive)
+              assert manifest['repository']==os.environ['GITHUB_REPOSITORY']
+              assert manifest['sourceCommit']==os.environ['GITHUB_SHA'] and manifest['workflowRun']==os.environ['GITHUB_RUN_ID']
+              assert manifest['rid']==rid and manifest['nativeAot'] is True and manifest['schemaVersion']==1
+              assert len(archive)==manifest['compressedBytes'] and hashlib.sha256(archive).hexdigest()==manifest['sha256']
+              assert len(binary)==manifest['binaryBytes'] and hashlib.sha256(binary).hexdigest()==manifest['binarySha256']
+          assert len(list(root.iterdir()))==4
+          PYCODE
+      - name: Publish commit-bound binaries together
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="uploader-$GITHUB_SHA"
-          gh release create "$tag" artifacts/release/* --target "$GITHUB_SHA" \
+          gh release create "$tag" artifacts/release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Native App Store Connect uploader ${GITHUB_SHA:0:12}" \
-            --notes 'Linux x64 Native AOT uploader. Source-commit and SHA-256 are recorded in uploader-manifest.json. The final executable passed the offline SDK/journal self-test. No Apple credentials were used.'
+            --notes 'Linux x64 and macOS arm64 Native AOT uploaders from the same source commit. Each has its own SHA-256/provenance manifest and passed the final executable offline SDK/journal self-test. No Apple credentials were used.'
