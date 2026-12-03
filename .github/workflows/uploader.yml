@@ -15,7 +15,41 @@ concurrency:
   group: native-uploader-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  sdk:
+    # The generated SDK is ~255 MB of C#; compiling it needs more memory than the 7 GB macos-15 runner
+    # has (Roslyn OOMs, or swaps past the timeout with analyzers off). Its IL is RID-neutral, so compile
+    # it once here with Linux swap and every analyzer, and let each native job link that exact assembly.
+    name: SDK assembly (IL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Reserve compiler swap
+        run: |
+          sudo fallocate -l 8G /mnt/uploader.swap
+          sudo chmod 600 /mnt/uploader.swap
+          sudo mkswap /mnt/uploader.swap
+          sudo swapon /mnt/uploader.swap
+      - name: Compile SDK assembly
+        run: >-
+          dotnet build src/libs/AppStoreConnect/AppStoreConnect.csproj -c Release
+          -p:GeneratePackageOnBuild=false -p:ContinuousIntegrationBuild=true
+          -p:TreatWarningsAsErrors=true -p:ProduceReferenceAssembly=false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdk-assembly
+          path: src/libs/AppStoreConnect/bin/Release/net10.0/
+          retention-days: 1
+          if-no-files-found: error
   build:
+    needs: sdk
     strategy:
       fail-fast: false
       matrix:
@@ -23,14 +57,9 @@ jobs:
           - rid: linux-x64
             runner: ubuntu-latest
             manifest: uploader-manifest.json
-            publish_args: ''
           - rid: osx-arm64
             runner: macos-15
             manifest: uploader-manifest-osx-arm64.json
-            # The 7 GB macos-15 runner has no swap lever: Roslyn's analyzer driver forces nullable
-            # snapshots over the generated SDK and dies with OutOfMemoryException. Skip Roslyn analyzers
-            # here; ILC still reports every trim/AOT warning at publish time, and those stay errors.
-            publish_args: -p:RunAnalyzers=false -p:UseSharedCompilation=false
     name: Native uploader (${{ matrix.rid }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -38,7 +67,6 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      DOTNET_gcServer: 0
       UPLOADER_RID: ${{ matrix.rid }}
       UPLOADER_MANIFEST: ${{ matrix.manifest }}
     steps:
@@ -60,12 +88,16 @@ jobs:
           sudo chmod 600 /mnt/uploader.swap
           sudo mkswap /mnt/uploader.swap
           sudo swapon /mnt/uploader.swap
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdk-assembly
+          path: src/libs/AppStoreConnect/bin/Release/net10.0/
       - name: Publish trimmed native executable
         run: >-
           dotnet publish src/tools/AppStoreConnect.Uploader/AppStoreConnect.Uploader.csproj
           -c Release -r ${{ matrix.rid }} -o artifacts/native
           -p:GeneratePackageOnBuild=false -p:ContinuousIntegrationBuild=true
-          -p:TreatWarningsAsErrors=true ${{ matrix.publish_args }}
+          -p:TreatWarningsAsErrors=true -p:BuildProjectReferences=false -p:ProduceReferenceAssembly=false
       - name: Exercise final native executable without network
         run: |
           artifacts/native/appstoreconnect-upload --help
