@@ -44,62 +44,18 @@ jobs:
           name: nuget-packages-Linux
           path: artifacts/sdk-package
 
+      - name: Install AutoSDK CLI
+        # The first release whose trim command accepts --package.
+        run: dotnet tool install --global autosdk.cli --version 0.35.0-preview.2.225
+
       - name: Run full trimming check against the published package
         run: |
           set -euo pipefail
-          # Trim the AppStoreConnect assembly exactly as the Publish job packaged it: a throwaway app
-          # references the nupkg from a local feed, roots the whole assembly and runs ILLink. Nothing in the
-          # SDK is compiled here; only the tiny Program.cs is.
+          # Trim the AppStoreConnect assembly exactly as the Publish job packaged it; nothing in the SDK is
+          # compiled again.
           packages=(artifacts/sdk-package/src/libs/AppStoreConnect/bin/Release/AppStoreConnect.*.nupkg)
           [ "${#packages[@]}" -eq 1 ] && [ -f "${packages[0]}" ] || { echo "::error::Expected exactly one AppStoreConnect package"; exit 1; }
-          feed="$(cd "$(dirname "${packages[0]}")" && pwd)"
-          version="$(basename "${packages[0]}" .nupkg)"
-          version="${version#AppStoreConnect.}"
-          mkdir -p trim-check
-          cat > trim-check/TrimmingCheck.csproj <<XML
-          <Project Sdk="Microsoft.NET.Sdk">
-            <PropertyGroup>
-              <OutputType>Exe</OutputType>
-              <TargetFramework>net10.0</TargetFramework>
-              <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
-              <SelfContained>true</SelfContained>
-              <PublishTrimmed>true</PublishTrimmed>
-              <!-- Report every trim warning, not one IL2104 summary per package assembly. -->
-              <TrimmerSingleWarn>false</TrimmerSingleWarn>
-              <EnableNETAnalyzers>false</EnableNETAnalyzers>
-              <RestorePackagesPath>packages</RestorePackagesPath>
-            </PropertyGroup>
-            <ItemGroup>
-              <PackageReference Include="AppStoreConnect" Version="[$version]" />
-              <TrimmerRootAssembly Include="AppStoreConnect" />
-            </ItemGroup>
-          </Project>
-          XML
-          echo 'return 0;' > trim-check/Program.cs
-          cat > trim-check/nuget.config <<XML
-          <?xml version="1.0" encoding="utf-8"?>
-          <configuration>
-            <packageSources>
-              <clear />
-              <add key="publish-run" value="$feed" />
-              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-            </packageSources>
-            <packageSourceMapping>
-              <packageSource key="publish-run"><package pattern="AppStoreConnect" /></packageSource>
-              <packageSource key="nuget.org"><package pattern="*" /></packageSource>
-            </packageSourceMapping>
-          </configuration>
-          XML
-          echo "Trimming AppStoreConnect $version from the Publish package"
-          status=0
-          dotnet publish trim-check/TrimmingCheck.csproj -c Release -o trim-check/out > trim-check/publish.log 2>&1 || status=$?
-          grep -E "warning IL[0-9]+|error " trim-check/publish.log | sort -u > trim-check/findings.txt || true
-          cat trim-check/findings.txt
-          [ "$status" -eq 0 ] || { echo "::error::Trimmed publish failed (exit $status)"; tail -n 40 trim-check/publish.log; exit 1; }
-          count="$(grep -c "warning IL" trim-check/findings.txt || true)"
-          [ "$count" -eq 0 ] || { echo "::error::$count trimming warning(s) in AppStoreConnect $version"; exit 1; }
-          size="$(stat -c %s trim-check/out/AppStoreConnect.dll 2>/dev/null || stat -f %z trim-check/out/AppStoreConnect.dll)"
-          echo "No trimming warnings found. AppStoreConnect $version is trimming-compatible (trimmed DLL: $size bytes)."
+          autosdk trim --package "${packages[0]}" --rid linux-x64
 
   auto-stable-release:
     name: Automatic stable release report
