@@ -20,8 +20,12 @@ jobs:
       run-tests: true
       additional-test-arguments: '--logger GitHubActions'
 
+  # The SDK is compiled once, by the publish job. This job trims the exact package it produced:
+  # `autosdk trim` used a ProjectReference and therefore compiled the ~255 MB SDK a second time
+  # (~6 min and an 8 GB swap); ILLink over the packaged assembly takes about a minute.
   trim-check:
     name: Trimming Check
+    needs: publish
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -29,29 +33,73 @@ jobs:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
-      - name: Add linker swap for the full Apple schema
+      - name: Download the published SDK package
+        uses: actions/download-artifact@v8
+        with:
+          name: nuget-packages-Linux
+          path: artifacts/sdk-package
+
+      - name: Run full trimming check against the published package
         run: |
-          swapon --show
-          df -h /mnt
-          sudo fallocate -l 8G /mnt/autosdk-trim.swap
-          sudo chmod 600 /mnt/autosdk-trim.swap
-          sudo mkswap /mnt/autosdk-trim.swap
-          sudo swapon /mnt/autosdk-trim.swap
-          free -h
-
-      - name: Install AutoSDK CLI
-        run: dotnet tool install --global autosdk.cli --prerelease
-
-      - name: Run full trimming check
-        run: autosdk trim src/libs/AppStoreConnect/AppStoreConnect.csproj
+          set -euo pipefail
+          # Trim the AppStoreConnect assembly exactly as the Publish job packaged it: a throwaway app
+          # references the nupkg from a local feed, roots the whole assembly and runs ILLink. Nothing in the
+          # SDK is compiled here; only the tiny Program.cs is.
+          packages=(artifacts/sdk-package/src/libs/AppStoreConnect/bin/Release/AppStoreConnect.*.nupkg)
+          [ "${#packages[@]}" -eq 1 ] && [ -f "${packages[0]}" ] || { echo "::error::Expected exactly one AppStoreConnect package"; exit 1; }
+          feed="$(cd "$(dirname "${packages[0]}")" && pwd)"
+          version="$(basename "${packages[0]}" .nupkg)"
+          version="${version#AppStoreConnect.}"
+          mkdir -p trim-check
+          cat > trim-check/TrimmingCheck.csproj <<XML
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+              <SelfContained>true</SelfContained>
+              <PublishTrimmed>true</PublishTrimmed>
+              <!-- Report every trim warning, not one IL2104 summary per package assembly. -->
+              <TrimmerSingleWarn>false</TrimmerSingleWarn>
+              <EnableNETAnalyzers>false</EnableNETAnalyzers>
+              <RestorePackagesPath>packages</RestorePackagesPath>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="AppStoreConnect" Version="[$version]" />
+              <TrimmerRootAssembly Include="AppStoreConnect" />
+            </ItemGroup>
+          </Project>
+          XML
+          echo 'return 0;' > trim-check/Program.cs
+          cat > trim-check/nuget.config <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="publish-run" value="$feed" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+            <packageSourceMapping>
+              <packageSource key="publish-run"><package pattern="AppStoreConnect" /></packageSource>
+              <packageSource key="nuget.org"><package pattern="*" /></packageSource>
+            </packageSourceMapping>
+          </configuration>
+          XML
+          echo "Trimming AppStoreConnect $version from the Publish package"
+          status=0
+          dotnet publish trim-check/TrimmingCheck.csproj -c Release -o trim-check/out > trim-check/publish.log 2>&1 || status=$?
+          grep -E "warning IL[0-9]+|error " trim-check/publish.log | sort -u > trim-check/findings.txt || true
+          cat trim-check/findings.txt
+          [ "$status" -eq 0 ] || { echo "::error::Trimmed publish failed (exit $status)"; tail -n 40 trim-check/publish.log; exit 1; }
+          count="$(grep -c "warning IL" trim-check/findings.txt || true)"
+          [ "$count" -eq 0 ] || { echo "::error::$count trimming warning(s) in AppStoreConnect $version"; exit 1; }
+          size="$(stat -c %s trim-check/out/AppStoreConnect.dll 2>/dev/null || stat -f %z trim-check/out/AppStoreConnect.dll)"
+          echo "No trimming warnings found. AppStoreConnect $version is trimming-compatible (trimmed DLL: $size bytes)."
 
   auto-stable-release:
     name: Automatic stable release report
