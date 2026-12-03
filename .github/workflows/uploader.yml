@@ -31,13 +31,29 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
+      - name: Identify compiler
+        id: compiler
+        run: echo "sdk=$(dotnet --version)" >> "$GITHUB_OUTPUT"
+      # The compile is ~6.5 of this workflow's ~8 minutes. Uploader-only or workflow-only changes and
+      # re-runs leave every SDK input unchanged, so they reuse the assembly compiled from identical
+      # sources by the same .NET SDK. Bump the leading version when the compile flags below change.
+      # A reused assembly's SourceLink metadata names the commit that first compiled it.
+      - uses: actions/cache@v5
+        id: sdk-cache
+        with:
+          path: src/libs/AppStoreConnect/bin/Release/net10.0/
+          key: >-
+            sdk-il-v1-${{ steps.compiler.outputs.sdk }}-${{ hashFiles('src/libs/**', '!src/libs/**/bin/**',
+            '!src/libs/**/obj/**', 'src/Directory.Build.props', 'src/key.snk', 'global.json') }}
       - name: Reserve compiler swap
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         run: |
           sudo fallocate -l 8G /mnt/uploader.swap
           sudo chmod 600 /mnt/uploader.swap
           sudo mkswap /mnt/uploader.swap
           sudo swapon /mnt/uploader.swap
       - name: Compile SDK assembly
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         run: >-
           dotnet build src/libs/AppStoreConnect/AppStoreConnect.csproj -c Release
           -p:GeneratePackageOnBuild=false -p:ContinuousIntegrationBuild=true
