@@ -1,71 +1,82 @@
 name: Publish native uploader
+# The uploader never compiles the generated SDK itself. The Publish workflow already compiles it once
+# (Release, every analyzer, tests, NuGet package); this workflow runs after a successful Publish run and
+# links the native executables against the exact AppStoreConnect.dll from that run's package. The SDK is
+# ~255 MB of C#: compiling it a second time here cost ~6.5 minutes per push, and on the 7 GB macos-15
+# runner it cannot be compiled at all (Roslyn OOMs, or swaps past the timeout with analyzers off).
 on:
   workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: [Publish]
+    types: [completed]
     branches: [main]
-    paths:
-      - src/tools/AppStoreConnect.Uploader/**
-      - src/libs/AppStoreConnect/**
-      - src/Directory.Build.props
-      - src/libs/Directory.Build.props
-      - .github/workflows/uploader.yml
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: native-uploader-${{ github.ref }}
+  group: native-uploader-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
+env:
+  UPLOADER_PATHS: >-
+    src/tools/AppStoreConnect.Uploader/ src/libs/AppStoreConnect/ src/Directory.Build.props
+    src/libs/Directory.Build.props .github/workflows/uploader.yml
 jobs:
-  sdk:
-    # The generated SDK is ~255 MB of C#; compiling it needs more memory than the 7 GB macos-15 runner
-    # has (Roslyn OOMs, or swaps past the timeout with analyzers off). Its IL is RID-neutral, so compile
-    # it once here with Linux swap and every analyzer, and let each native job link that exact assembly.
-    name: SDK assembly (IL)
+  resolve:
+    name: Resolve source and SDK package
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      DOTNET_NOLOGO: true
-      DOTNET_CLI_TELEMETRY_OPTOUT: true
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      publish_run: ${{ steps.resolve.outputs.publish_run }}
+      build: ${{ steps.resolve.outputs.build }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: 10.0.x
-      - name: Identify compiler
-        id: compiler
-        run: echo "sdk=$(dotnet --version)" >> "$GITHUB_OUTPUT"
-      # The compile is ~6.5 of this workflow's ~8 minutes. Uploader-only or workflow-only changes and
-      # re-runs leave every SDK input unchanged, so they reuse the assembly compiled from identical
-      # sources by the same .NET SDK. Bump the leading version when the compile flags below change.
-      # A reused assembly's SourceLink metadata names the commit that first compiled it.
-      - uses: actions/cache@v5
-        id: sdk-cache
-        with:
-          path: src/libs/AppStoreConnect/bin/Release/net10.0/
-          key: >-
-            sdk-il-v1-${{ steps.compiler.outputs.sdk }}-${{ hashFiles('src/libs/**', '!src/libs/**/bin/**',
-            '!src/libs/**/obj/**', 'src/Directory.Build.props', 'src/key.snk', 'global.json') }}
-      - name: Reserve compiler swap
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
+      - name: Resolve commit, package run and whether anything changed
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          sudo fallocate -l 8G /mnt/uploader.swap
-          sudo chmod 600 /mnt/uploader.swap
-          sudo mkswap /mnt/uploader.swap
-          sudo swapon /mnt/uploader.swap
-      - name: Compile SDK assembly
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
-        run: >-
-          dotnet build src/libs/AppStoreConnect/AppStoreConnect.csproj -c Release
-          -p:GeneratePackageOnBuild=false -p:ContinuousIntegrationBuild=true
-          -p:TreatWarningsAsErrors=true -p:ProduceReferenceAssembly=false
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sdk-assembly
-          path: src/libs/AppStoreConnect/bin/Release/net10.0/
-          retention-days: 1
-          if-no-files-found: error
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          if [ "$EVENT" = workflow_run ]; then
+            sha="$RUN_SHA"; publish_run="$RUN_ID"
+          else
+            sha="$GITHUB_SHA"
+            publish_run="$(gh run list -R "$repo" -w dotnet.yml -c "$sha" --status success --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')"
+            [ -n "$publish_run" ] || { echo "::error::No successful Publish run for $sha; its NuGet package is the SDK input."; exit 1; }
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "publish_run=$publish_run" >> "$GITHUB_OUTPUT"
+          build=true
+          if gh release view "uploader-$sha" -R "$repo" > /dev/null 2>&1; then
+            # A published commit-bound release is immutable: consumers pin its hashes.
+            echo "::notice title=Uploader already released::uploader-$sha exists and is kept as published."
+            build=false
+          elif [ "$EVENT" = workflow_run ]; then
+            last="$(gh release list -R "$repo" --limit 100 --json tagName --jq '[.[].tagName | select(startswith("uploader-"))][0] // empty')"
+            if [ -n "$last" ]; then
+              # The compare API lists at most 300 files; a truncated or failed answer counts as changed.
+              if files="$(gh api "repos/$repo/compare/${last#uploader-}...$sha" --jq 'if (.files | length) >= 300 then "TRUNCATED" else .files[].filename end')"; then
+                build=false
+                while IFS= read -r file; do
+                  [ "$file" = TRUNCATED ] && { build=true; break; }
+                  for prefix in $UPLOADER_PATHS; do
+                    case "$file" in "$prefix"*) build=true; break 2 ;; esac
+                  done
+                done <<< "$files"
+                [ "$build" = true ] || echo "::notice title=Uploader unchanged::No uploader or SDK input changed since $last."
+              fi
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha publish_run=$publish_run build=$build"
   build:
-    needs: sdk
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -85,8 +96,12 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
       UPLOADER_RID: ${{ matrix.rid }}
       UPLOADER_MANIFEST: ${{ matrix.manifest }}
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      SDK_PUBLISH_RUN: ${{ needs.resolve.outputs.publish_run }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
@@ -106,8 +121,22 @@ jobs:
           sudo swapon /mnt/uploader.swap
       - uses: actions/download-artifact@v8
         with:
-          name: sdk-assembly
-          path: src/libs/AppStoreConnect/bin/Release/net10.0/
+          name: nuget-packages-Linux
+          path: artifacts/sdk-package
+          run-id: ${{ needs.resolve.outputs.publish_run }}
+          github-token: ${{ github.token }}
+      - name: Take the SDK assembly from the published package
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(artifacts/sdk-package/src/libs/AppStoreConnect/bin/Release/AppStoreConnect.*.nupkg)
+          [ "${#packages[@]}" -eq 1 ] && [ -f "${packages[0]}" ] || { echo "::error::Expected exactly one AppStoreConnect package"; exit 1; }
+          out=src/libs/AppStoreConnect/bin/Release/net10.0
+          mkdir -p "$out"
+          unzip -p "${packages[0]}" lib/net10.0/AppStoreConnect.dll > "$out/AppStoreConnect.dll"
+          [ -s "$out/AppStoreConnect.dll" ] || { echo "::error::Package has no lib/net10.0/AppStoreConnect.dll"; exit 1; }
+          echo "SDK_PACKAGE=$(basename "${packages[0]}")" >> "$GITHUB_ENV"
+          echo "SDK_ASSEMBLY_SHA256=$(shasum -a 256 "$out/AppStoreConnect.dll" | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Publish trimmed native executable
         run: >-
           dotnet publish src/tools/AppStoreConnect.Uploader/AppStoreConnect.Uploader.csproj
@@ -130,9 +159,11 @@ jobs:
           binary=Path('artifacts/native/appstoreconnect-upload')
           archive=Path(f'artifacts/release/appstoreconnect-upload-{rid}.gz')
           digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-          manifest=dict(schemaVersion=1,repository=os.environ['GITHUB_REPOSITORY'],sourceCommit=os.environ['GITHUB_SHA'],
+          manifest=dict(schemaVersion=1,repository=os.environ['GITHUB_REPOSITORY'],sourceCommit=os.environ['SOURCE_SHA'],
               workflowRun=os.environ['GITHUB_RUN_ID'],rid=rid,nativeAot=True,
               dotnetSdk=subprocess.check_output(['dotnet','--version'],text=True).strip(),
+              sdkPublishRun=os.environ['SDK_PUBLISH_RUN'],sdkPackage=os.environ['SDK_PACKAGE'],
+              sdkAssemblySha256=os.environ['SDK_ASSEMBLY_SHA256'],
               compressedBytes=archive.stat().st_size,sha256=digest(archive),binaryBytes=binary.stat().st_size,binarySha256=digest(binary))
           Path('artifacts/release',os.environ['UPLOADER_MANIFEST']).write_text(json.dumps(manifest,indent=2)+'\n')
           print(json.dumps(manifest))
@@ -145,10 +176,12 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   release:
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -161,22 +194,30 @@ jobs:
           import gzip,hashlib,json,os
           from pathlib import Path
           root=Path('artifacts/release')
+          assemblies=set()
           for rid, name in [('linux-x64','uploader-manifest.json'), ('osx-arm64','uploader-manifest-osx-arm64.json')]:
               manifest=json.loads((root/name).read_text())
               archive=(root/f'appstoreconnect-upload-{rid}.gz').read_bytes()
               binary=gzip.decompress(archive)
               assert manifest['repository']==os.environ['GITHUB_REPOSITORY']
-              assert manifest['sourceCommit']==os.environ['GITHUB_SHA'] and manifest['workflowRun']==os.environ['GITHUB_RUN_ID']
+              assert manifest['sourceCommit']==os.environ['SOURCE_SHA'] and manifest['workflowRun']==os.environ['GITHUB_RUN_ID']
               assert manifest['rid']==rid and manifest['nativeAot'] is True and manifest['schemaVersion']==1
               assert len(archive)==manifest['compressedBytes'] and hashlib.sha256(archive).hexdigest()==manifest['sha256']
               assert len(binary)==manifest['binaryBytes'] and hashlib.sha256(binary).hexdigest()==manifest['binarySha256']
+              assemblies.add(manifest['sdkAssemblySha256'])
+          assert len(assemblies)==1, 'Both RIDs must link the same SDK assembly'
           assert len(list(root.iterdir()))==4
           PYCODE
       - name: Publish commit-bound binaries together
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="uploader-$GITHUB_SHA"
-          gh release create "$tag" artifacts/release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Native App Store Connect uploader ${GITHUB_SHA:0:12}" \
-            --notes 'Linux x64 and macOS arm64 Native AOT uploaders from the same source commit. Each has its own SHA-256/provenance manifest and passed the final executable offline SDK/journal self-test. No Apple credentials were used.'
+          tag="uploader-$SOURCE_SHA"
+          # Idempotent: a re-run or a racing run never replaces assets that consumers may already pin.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice title=Uploader already released::$tag exists; its published assets are kept unchanged."
+            exit 0
+          fi
+          gh release create "$tag" artifacts/release/* --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "Native App Store Connect uploader ${SOURCE_SHA:0:12}" \
+            --notes 'Linux x64 and macOS arm64 Native AOT uploaders from the same source commit, linked against the AppStoreConnect assembly from that commit'"'"'s Publish run. Each has its own SHA-256/provenance manifest and passed the final executable offline SDK/journal self-test. No Apple credentials were used.'
