@@ -23,9 +23,14 @@ jobs:
           - rid: linux-x64
             runner: ubuntu-latest
             manifest: uploader-manifest.json
+            publish_args: ''
           - rid: osx-arm64
             runner: macos-15
             manifest: uploader-manifest-osx-arm64.json
+            # The 7 GB macos-15 runner has no swap lever: Roslyn's analyzer driver forces nullable
+            # snapshots over the generated SDK and dies with OutOfMemoryException. Skip Roslyn analyzers
+            # here; ILC still reports every trim/AOT warning at publish time, and those stay errors.
+            publish_args: -p:RunAnalyzers=false -p:UseSharedCompilation=false
     name: Native uploader (${{ matrix.rid }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -33,6 +38,7 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      DOTNET_gcServer: 0
       UPLOADER_RID: ${{ matrix.rid }}
       UPLOADER_MANIFEST: ${{ matrix.manifest }}
     steps:
@@ -59,7 +65,7 @@ jobs:
           dotnet publish src/tools/AppStoreConnect.Uploader/AppStoreConnect.Uploader.csproj
           -c Release -r ${{ matrix.rid }} -o artifacts/native
           -p:GeneratePackageOnBuild=false -p:ContinuousIntegrationBuild=true
-          -p:TreatWarningsAsErrors=true
+          -p:TreatWarningsAsErrors=true ${{ matrix.publish_args }}
       - name: Exercise final native executable without network
         run: |
           artifacts/native/appstoreconnect-upload --help
